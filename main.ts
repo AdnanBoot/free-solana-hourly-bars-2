@@ -1,219 +1,229 @@
-// Free Solana Hourly Bars Sprint II — MACD trend + RSI dip bot.
+// Free Solana Hourly Bars Sprint II — trend-dip bot on MACD + RSI.
 //
-// Long only, no leverage, no shorts. On every hourly bar the bot folds the
-// replayed bars into a per-symbol MACD(12, 26, 9) and a Wilder RSI(14) and
-// buys only an oversold dip inside an upturning trend: MACD above its
-// signal line while RSI sits at or under 40. A dip with MACD under its
-// signal line is a falling knife, not a bounce, so the bot leaves it alone.
-// No momentum chase, no breakout buy — on the dev window the dip is the
-// only entry with positive expectancy, and only with MACD confirming.
+// The bot only ever goes long, never uses leverage and never shorts. Each
+// hourly bar it replays the bars the harness sends, keeps one MACD(12, 26,
+// 9) and one Wilder RSI(14) per symbol, and buys a dip only when the
+// trend has already turned: the MACD line sits above its signal line
+// while the RSI is at or under 40. A cheap price with the MACD still below
+// its signal is a falling knife, not a bounce, and the bot stays out.
+// There is no momentum chase and no breakout buy anywhere in here —
+// across the dev window the confirmed dip is the only entry that pays,
+// and only when the MACD says the turn is real.
 //
-// Exits, checked on every bar: take profit +3% over cost, stop loss
-// -2.5%, a 4% trailing stop under the peak close since entry, RSI at or
-// over 72, or a 24-bar time stop. A bounce that does not pay within a day
-// is not held into the next leg down. A position is never resized and
-// never averaged down.
+// Every held position is re-judged on each bar and sold when any of these
+// fires: +3% over its cost, -2.5% under its cost, a 4% pullback from the
+// best close since entry, RSI at or over 72, or 24 bars held. A bounce
+// that has not paid within a day is not carried into the next leg down.
+// Positions are never topped up and never averaged down.
 //
-// Sizing: equity split over 5 slots, capped by the harness's 25%
-// per-symbol weight cap and the 1 USDC minimum notional. Sells go out
-// first in a reply and buys behind them, funded by the cash already on
-// hand (a sell's proceeds only fund the next bar's buys). Slippage is
-// capped at 3% so a gapped open refuses the order instead of filling it
-// far from the close the decision was made on; a refused order is retried
-// while its signal holds. A bar with zero volume signals nothing.
+// Sizing splits equity five ways, then caps each buy at the harness's 25%
+// weight limit and the 1 USDC minimum notional. Replies list sells first
+// and buys after them, paid for with cash already in hand — a sell's
+// proceeds only fund buys on a later bar. Slippage is capped at 3%, so a
+// gapped open refuses the order instead of filling far from the close the
+// decision was made on, and a refused order is retried while its signal
+// holds. A zero-volume bar signals nothing.
 //
-// Deterministic: no clock, no environment, no unseeded randomness. All
-// decisions come from the bars the harness replays, in fixed order, with
-// universe order breaking every tie. The indicators run in float64 on
-// + - * / alone, so the same bars give the same orders, run after run.
+// Everything is deterministic: no clock, no environment, no unseeded
+// randomness. Decisions come only from the replayed bars, in fixed order,
+// with universe order breaking every tie. Indicators run in float64 on
+// + - * / alone, so the same bars always produce the same orders.
 
 import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput } from "./vendor/makefun-bars.ts";
 
 /** MACD spans, in bars. */
-const FAST_BARS = 12;
-const SLOW_BARS = 26;
-const SIGNAL_BARS = 9;
+const MACD_FAST = 12;
+const MACD_SLOW = 26;
+const MACD_SIGNAL = 9;
 /** RSI lookback, in bars. */
-const RSI_BARS = 14;
-/** Entry: RSI at or under this (oversold) while MACD is above its signal. */
-const RSI_ENTRY_AT_MOST = 40;
-/** Exit: RSI at or over this (overbought). */
-const RSI_EXIT_AT_LEAST = 72;
-/** Take profit: position worth this over its cost (3%). */
-const TAKE_PROFIT_NUM = 103n;
-const TAKE_PROFIT_DEN = 100n;
-/** Stop loss: position worth this under its cost (2.5%). */
-const STOP_NUM = 975n;
-const STOP_DEN = 1000n;
-/** Trailing stop: close this far under its peak since entry (4%). */
-const TRAIL_BPS = 400;
-/** Time stop: exit a position this many bars after it opened (24). */
-const MAX_HOLD_BARS = 24;
-/** Sizing: equity over this many slots (each buy still capped at 25% weight). */
-const SIZE_SLOTS = 5;
+const RSI_LEN = 14;
+/** Buy only while the RSI is at or under this (oversold) with MACD above signal. */
+const RSI_BUY_MAX = 40;
+/** Sell when the RSI reaches this (overbought). */
+const RSI_SELL_MIN = 72;
+/** Take profit: position worth this much over its cost (3%). */
+const TP_NUM = 103n;
+const TP_DEN = 100n;
+/** Stop loss: position worth this much under its cost (2.5%). */
+const SL_NUM = 975n;
+const SL_DEN = 1000n;
+/** Trailing stop: sell this far under the peak close since entry (4%). */
+const TRAIL_STOP_BPS = 400;
+/** Time stop: exit this many bars after the position opened (24). */
+const HOLD_LIMIT = 24;
+/** Sizing: equity split this many ways (each buy still capped at 25% weight). */
+const EQUITY_SPLITS = 5;
 /** Most symbols held at once (the universe). */
-const MAX_SLOTS = 7;
+const MAX_HELD = 7;
 /** Slippage caps, in bps. */
-const BUY_SLIPPAGE_BPS = 300;
-const SELL_SLIPPAGE_BPS = 300;
+const BUY_SLIP_BPS = 300;
+const SELL_SLIP_BPS = 300;
 
-interface Series {
-  /** The first SLOW_BARS closes, until the EMAs start. */
-  warm: number[];
-  fast: number | null;
-  slow: number | null;
-  /** The first SIGNAL_BARS MACD values, until the signal line starts. */
-  macds: number[];
-  signal: number | null;
-  /** RSI state: last close, first changes, then Wilder averages. */
-  last: number | null;
-  first: number[];
-  gain: number | null;
-  loss: number | null;
+interface Tracker {
+  /** The first MACD_SLOW closes, until the EMAs seed. */
+  seedCloses: number[];
+  fastEma: number | null;
+  slowEma: number | null;
+  /** The first MACD_SIGNAL MACD values, until the signal line seeds. */
+  seedMacds: number[];
+  signalEma: number | null;
+  /** RSI state: previous close, first changes, then Wilder averages. */
+  prevClose: number | null;
+  seedChanges: number[];
+  avgGain: number | null;
+  avgLoss: number | null;
 }
 
-const series = new Map<string, Series>();
-/** Highest close seen while holding a symbol (trailing stop). */
-const peaks = new Map<string, number>();
+const trackers = new Map<string, Tracker>();
+/** Best close seen while holding a symbol (trailing stop). */
+const highs = new Map<string, number>();
 /** Bar seq each position first appeared on (time stop). */
-const opened = new Map<string, number>();
+const entryBar = new Map<string, number>();
 /** Symbols held on the previous batch, to spot fresh fills. */
-let prevHeld = new Set<string>();
+let heldBefore = new Set<string>();
 
-const mean = (xs: readonly number[]): number => xs.reduce((a, x) => a + x, 0) / xs.length;
-const ema = (last: number, x: number, bars: number): number => (x - last) * (2 / (bars + 1)) + last;
+const average = (xs: readonly number[]): number => xs.reduce((a, x) => a + x, 0) / xs.length;
+const emaStep = (prev: number, x: number, bars: number): number => (x - prev) * (2 / (bars + 1)) + prev;
 
-function getSeries(symbol: string): Series {
-  let s = series.get(symbol);
-  if (s === undefined) {
-    s = { warm: [], fast: null, slow: null, macds: [], signal: null, last: null, first: [], gain: null, loss: null };
-    series.set(symbol, s);
+function seriesFor(symbol: string): Tracker {
+  let t = trackers.get(symbol);
+  if (t === undefined) {
+    t = { seedCloses: [], fastEma: null, slowEma: null, seedMacds: [], signalEma: null, prevClose: null, seedChanges: [], avgGain: null, avgLoss: null };
+    trackers.set(symbol, t);
   }
-  return s;
+  return t;
 }
 
-function rsi(s: Series): number | null {
-  if (s.gain === null || s.loss === null) return null;
-  const moved = s.gain + s.loss;
-  return moved === 0 ? 50 : (100 * s.gain) / moved;
+function rsiValue(t: Tracker): number | null {
+  if (t.avgGain === null || t.avgLoss === null) return null;
+  const moved = t.avgGain + t.avgLoss;
+  return moved === 0 ? 50 : (100 * t.avgGain) / moved;
 }
 
-/** Fold a bar into its symbol's indicators; true when MACD confirms an oversold dip. */
-function push(bar: Bar): boolean {
-  const s = getSeries(bar.symbol);
+/** Fold one bar into its symbol's indicators; true when MACD confirms an oversold dip. */
+function ingest(bar: Bar): boolean {
+  const t = seriesFor(bar.symbol);
   const c = Number(bar.c);
-  if (s.slow === null || s.fast === null) {
-    s.warm.push(c);
-    if (s.warm.length === SLOW_BARS) {
-      s.slow = mean(s.warm);
-      s.fast = mean(s.warm.slice(SLOW_BARS - FAST_BARS));
+  if (t.slowEma === null || t.fastEma === null) {
+    t.seedCloses.push(c);
+    if (t.seedCloses.length === MACD_SLOW) {
+      t.slowEma = average(t.seedCloses);
+      t.fastEma = average(t.seedCloses.slice(MACD_SLOW - MACD_FAST));
     }
   } else {
-    s.fast = ema(s.fast, c, FAST_BARS);
-    s.slow = ema(s.slow, c, SLOW_BARS);
+    t.fastEma = emaStep(t.fastEma, c, MACD_FAST);
+    t.slowEma = emaStep(t.slowEma, c, MACD_SLOW);
   }
   let macd: number | null = null;
-  if (s.slow !== null && s.fast !== null) {
-    macd = s.fast - s.slow;
-    if (s.signal !== null) {
-      s.signal = ema(s.signal, macd, SIGNAL_BARS);
+  if (t.slowEma !== null && t.fastEma !== null) {
+    macd = t.fastEma - t.slowEma;
+    if (t.signalEma !== null) {
+      t.signalEma = emaStep(t.signalEma, macd, MACD_SIGNAL);
     } else {
-      s.macds.push(macd);
-      if (s.macds.length === SIGNAL_BARS) s.signal = mean(s.macds);
+      t.seedMacds.push(macd);
+      if (t.seedMacds.length === MACD_SIGNAL) t.signalEma = average(t.seedMacds);
     }
   }
-  if (s.last !== null) {
-    const change = c - s.last;
-    if (s.gain === null || s.loss === null) {
-      s.first.push(change);
-      if (s.first.length === RSI_BARS) {
-        s.gain = s.first.reduce((a, x) => a + (x > 0 ? x : 0), 0) / RSI_BARS;
-        s.loss = s.first.reduce((a, x) => a + (x < 0 ? -x : 0), 0) / RSI_BARS;
+  if (t.prevClose !== null) {
+    const change = c - t.prevClose;
+    if (t.avgGain === null || t.avgLoss === null) {
+      t.seedChanges.push(change);
+      if (t.seedChanges.length === RSI_LEN) {
+        t.avgGain = t.seedChanges.reduce((a, x) => a + (x > 0 ? x : 0), 0) / RSI_LEN;
+        t.avgLoss = t.seedChanges.reduce((a, x) => a + (x < 0 ? -x : 0), 0) / RSI_LEN;
       }
     } else {
-      s.gain = (s.gain * (RSI_BARS - 1) + (change > 0 ? change : 0)) / RSI_BARS;
-      s.loss = (s.loss * (RSI_BARS - 1) + (change < 0 ? -change : 0)) / RSI_BARS;
+      t.avgGain = (t.avgGain * (RSI_LEN - 1) + (change > 0 ? change : 0)) / RSI_LEN;
+      t.avgLoss = (t.avgLoss * (RSI_LEN - 1) + (change < 0 ? -change : 0)) / RSI_LEN;
     }
   }
-  s.last = c;
+  t.prevClose = c;
 
-  if (macd === null || s.signal === null || bar.v === "0") return false;
-  if (macd <= s.signal) return false;
-  const r = rsi(s);
-  return r !== null && r <= RSI_ENTRY_AT_MOST;
+  if (macd === null || t.signalEma === null || bar.v === "0") return false;
+  if (macd <= t.signalEma) return false;
+  const r = rsiValue(t);
+  return r !== null && r <= RSI_BUY_MAX;
 }
 
 /** Whether a held position exits on this bar's close. */
-function exits(state: BarsState, seq: number, symbol: string, held: { qty: bigint; cost: bigint }): boolean {
-  const r = rsi(getSeries(symbol));
-  if (r !== null && r >= RSI_EXIT_AT_LEAST) return true;
+function shouldExit(state: BarsState, seq: number, symbol: string, held: { qty: bigint; cost: bigint }): boolean {
+  const r = rsiValue(seriesFor(symbol));
+  if (r !== null && r >= RSI_SELL_MIN) return true;
   const value = state.value(symbol, held.qty);
-  if (value * TAKE_PROFIT_DEN >= held.cost * TAKE_PROFIT_NUM) return true;
-  if (value * STOP_DEN <= held.cost * STOP_NUM) return true;
-  const peak = peaks.get(symbol);
+  if (value * TP_DEN >= held.cost * TP_NUM) return true;
+  if (value * SL_DEN <= held.cost * SL_NUM) return true;
+  const peak = highs.get(symbol);
   const now = state.close(symbol);
-  if (peak !== undefined && now !== null && Number(now) < peak * (1 - TRAIL_BPS / 10000)) return true;
-  const since = opened.get(symbol);
-  if (since !== undefined && seq - since >= MAX_HOLD_BARS) return true;
+  if (peak !== undefined && now !== null && Number(now) < peak * (1 - TRAIL_STOP_BPS / 10000)) return true;
+  const since = entryBar.get(symbol);
+  if (since !== undefined && seq - since >= HOLD_LIMIT) return true;
   return false;
+}
+
+/** Refresh each held symbol's peak close; drop bookkeeping for sold symbols. */
+function refreshPeaks(state: BarsState): void {
+  for (const symbol of state.positions.keys()) {
+    const now = state.close(symbol);
+    if (now === null) continue;
+    const close = Number(now);
+    if (!heldBefore.has(symbol)) highs.set(symbol, close);
+    const peak = highs.get(symbol);
+    if (peak !== undefined && close > peak) highs.set(symbol, close);
+  }
+  for (const symbol of heldBefore) {
+    if (!state.positions.has(symbol)) {
+      highs.delete(symbol);
+      entryBar.delete(symbol);
+    }
+  }
+  heldBefore = new Set(state.positions.keys());
+}
+
+function handleBatch(state: BarsState, batch: { seq: number; bars: Bar[]; fills: { side: string; status: string; symbol: string }[] }): (SellInput | BuyInput)[] {
+  for (const f of batch.fills) {
+    if (f.side === "buy" && f.status === "filled") entryBar.set(f.symbol, batch.seq);
+  }
+  const dips = new Map<string, boolean>();
+  for (const bar of batch.bars) dips.set(bar.symbol, ingest(bar));
+  refreshPeaks(state);
+
+  if (state.warmingUp) return [];
+
+  const { caps, fees } = state.hello;
+  const exitOrders: SellInput[] = [];
+  const buyCandidates: string[] = [];
+  for (const { symbol } of state.hello.symbols) {
+    if (!dips.has(symbol)) continue;
+    const held = state.positions.get(symbol);
+    if (held !== undefined) {
+      if (shouldExit(state, batch.seq, symbol, held)) {
+        exitOrders.push({ side: "sell", symbol, qty: held.qty, max_slippage_bps: SELL_SLIP_BPS });
+      }
+    } else if (dips.get(symbol)) {
+      buyCandidates.push(symbol);
+    }
+  }
+
+  const orders: (SellInput | BuyInput)[] = exitOrders.slice(0, caps.max_orders_per_bar);
+  const slots = Math.min(MAX_HELD, state.hello.symbols.length, caps.max_open_positions);
+  const perSlot = state.equity / BigInt(EQUITY_SPLITS);
+  const weightCap = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
+  let openSlots = slots - state.positions.size;
+  let spendable = state.cash;
+  for (const symbol of buyCandidates) {
+    if (openSlots <= 0 || orders.length >= caps.max_orders_per_bar) break;
+    let slice = perSlot < weightCap ? perSlot : weightCap;
+    if (spendable < slice) slice = spendable;
+    if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) break;
+    orders.push({ side: "buy", symbol, notional_quote_units: slice, max_slippage_bps: BUY_SLIP_BPS });
+    spendable -= slice;
+    openSlots--;
+  }
+  return orders;
 }
 
 await runBars({
   onBatch(state, batch) {
-    for (const f of batch.fills) {
-      if (f.side === "buy" && f.status === "filled") opened.set(f.symbol, batch.seq);
-    }
-    const signals = new Map<string, boolean>();
-    for (const bar of batch.bars) signals.set(bar.symbol, push(bar));
-
-    // Track the peak close of every fresh fill for the trailing stop.
-    for (const symbol of state.positions.keys()) {
-      const now = state.close(symbol);
-      if (now === null) continue;
-      if (!prevHeld.has(symbol)) peaks.set(symbol, Number(now));
-      const peak = peaks.get(symbol);
-      if (peak !== undefined && Number(now) > peak) peaks.set(symbol, Number(now));
-    }
-    for (const symbol of prevHeld) {
-      if (!state.positions.has(symbol)) {
-        peaks.delete(symbol);
-        opened.delete(symbol);
-      }
-    }
-    prevHeld = new Set(state.positions.keys());
-
-    if (state.warmingUp) return [];
-
-    const { caps, fees } = state.hello;
-    const sells: SellInput[] = [];
-    const entries: string[] = [];
-    for (const { symbol } of state.hello.symbols) {
-      if (!signals.has(symbol)) continue;
-      const held = state.positions.get(symbol);
-      if (held !== undefined) {
-        if (exits(state, batch.seq, symbol, held)) {
-          sells.push({ side: "sell", symbol, qty: held.qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
-        }
-      } else if (signals.get(symbol)) {
-        entries.push(symbol);
-      }
-    }
-
-    const orders: (SellInput | BuyInput)[] = sells.slice(0, caps.max_orders_per_bar);
-    const slots = Math.min(MAX_SLOTS, state.hello.symbols.length, caps.max_open_positions);
-    const stake = state.equity / BigInt(SIZE_SLOTS);
-    const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
-    let room = slots - state.positions.size;
-    let cash = state.cash;
-    for (const symbol of entries) {
-      if (room <= 0 || orders.length >= caps.max_orders_per_bar) break;
-      let slice = stake < byWeight ? stake : byWeight;
-      if (cash < slice) slice = cash;
-      if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) break;
-      orders.push({ side: "buy", symbol, notional_quote_units: slice, max_slippage_bps: BUY_SLIPPAGE_BPS });
-      cash -= slice;
-      room--;
-    }
-    return orders;
+    return handleBatch(state, batch);
   },
 });
