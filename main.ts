@@ -1,27 +1,26 @@
 // Free Solana Hourly Bars Sprint II — MACD trend + RSI dip bot.
 //
-// Long only, no leverage, no shorts. Every hourly bar the bot replays the
-// bars the harness sends and keeps, per symbol, a MACD(12, 26, 9) and a
-// Wilder RSI(14). It buys only an oversold dip inside an upturning trend:
-// the MACD sits above its signal line while the RSI is under 40. A dip
-// with the MACD under its signal line is a falling knife, not a bounce,
-// and the bot leaves it alone. Nothing else enters: no momentum chase, no
-// breakout buy. On the dev window the dip is the only entry with a
-// positive expectancy, and only when the MACD confirms the turn.
+// Long only, no leverage, no shorts. On every hourly bar the bot folds the
+// replayed bars into a per-symbol MACD(12, 26, 9) and a Wilder RSI(14) and
+// buys only an oversold dip inside an upturning trend: MACD above its
+// signal line while RSI sits at or under 40. A dip with MACD under its
+// signal line is a falling knife, not a bounce, so the bot leaves it alone.
+// No momentum chase, no breakout buy — on the dev window the dip is the
+// only entry with positive expectancy, and only with MACD confirming.
 //
-// Exits, checked on every bar: take profit at +3% over cost, stop at
-// -2.5%, a 4% trailing stop under the peak close since entry, RSI over 72,
-// or a 24-bar time stop. A bounce that does not pay within a day is not
-// held into the next leg down. A position is never resized and never
-// averaged down.
+// Exits, checked on every bar: take profit +3% over cost, stop loss
+// -2.5%, a 4% trailing stop under the peak close since entry, RSI at or
+// over 72, or a 24-bar time stop. A bounce that does not pay within a day
+// is not held into the next leg down. A position is never resized and
+// never averaged down.
 //
-// Sizing: equity over the 7 symbols, capped by the harness's 25% per-symbol
-// weight cap and the 1 USDC minimum notional. Sells go out first in a reply
-// and buys behind them, funded by the cash already on hand (a sell's
-// proceeds only fund the next bar's buys). Slippage is capped at 3% so a
-// gapped open refuses the order instead of filling it far from the close the
-// decision was made on; a refused order is retried while its signal holds.
-// A bar with zero volume signals nothing.
+// Sizing: equity split over 5 slots, capped by the harness's 25%
+// per-symbol weight cap and the 1 USDC minimum notional. Sells go out
+// first in a reply and buys behind them, funded by the cash already on
+// hand (a sell's proceeds only fund the next bar's buys). Slippage is
+// capped at 3% so a gapped open refuses the order instead of filling it
+// far from the close the decision was made on; a refused order is retried
+// while its signal holds. A bar with zero volume signals nothing.
 //
 // Deterministic: no clock, no environment, no unseeded randomness. All
 // decisions come from the bars the harness replays, in fixed order, with
@@ -38,7 +37,7 @@ const SIGNAL_BARS = 9;
 const RSI_BARS = 14;
 /** Entry: RSI at or under this (oversold) while MACD is above its signal. */
 const RSI_ENTRY_AT_MOST = 40;
-/** Exit: RSI over this (overbought). */
+/** Exit: RSI at or over this (overbought). */
 const RSI_EXIT_AT_LEAST = 72;
 /** Take profit: position worth this over its cost (3%). */
 const TAKE_PROFIT_NUM = 103n;
